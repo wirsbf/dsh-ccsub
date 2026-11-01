@@ -48,6 +48,12 @@ import {
   sessionHeadroom,
 } from './accounts.js';
 import { ClientAuth } from './auth.js';
+import { BillingError, BillingLedger, PLANS, formatMicros, periodKeyFor, planFor, priceCall, toMicros } from './billing.js';
+import { InviteDirectory, InvitesError } from './invites.js';
+import { EgressHealth } from './health.js';
+import { ProxyPool, ProxyPoolError } from './proxy-pool.js';
+import { checkProxy } from './proxy-check.js';
+import { costOf } from './pricing.js';
 import { THINKING_BETAS, ensureBaseBetas, wantsThinkingBetas, withClaudeIdentity } from './identity.js';
 import { LoginSessions } from './login.js';
 import { SessionBindings, fingerprintOf } from './sessions.js';
@@ -57,7 +63,7 @@ import { exchangeCode, parseAuthorizationInput, refreshGrant } from './oauth.js'
 import { sanitizeBody } from './sanitize.js';
 import { hasJsonBody, upstreamFor } from './upstream.js';
 import { UsageLedger, UsageObserver } from './usage.js';
-import { AUTO_ACCOUNT, UserDirectory, UsersError } from './users.js';
+import { AUTO_ACCOUNT, LEGACY_USER_ID, UserDirectory, UsersError } from './users.js';
 
 /** Responses must never be cached by an intermediary. */
 const NO_STORE = 'no-store';
@@ -160,12 +166,61 @@ export function createServer(options) {
       : undefined);
   const sessions = new LoginSessions({ ttlMs: config.loginTtlMs });
   const adminSessions = new AdminSessions();
+  /**
+   * Invitations and the money ledger.
+   *
+   * Both are injected by the entry point so a test can hold them in a scratch
+   * directory, and both are optional so a deployment without a writable volume
+   * still serves the relay: without them the registration routes are unavailable
+   * and billing is inert, which is exactly what this server did before either
+   * existed.
+   */
+  const invites =
+    options.invites ??
+    (typeof config?.invitesPath === 'string' && config.invitesPath.length > 0
+      ? new InviteDirectory({ path: config.invitesPath, logger })
+      : undefined);
+  const billing =
+    options.billing ??
+    (typeof config?.billingPath === 'string' && config.billingPath.length > 0
+      ? new BillingLedger({ path: config.billingPath, logger })
+      : undefined);
+  const billingEnforce = config?.billing?.enforce === true;
+  const requireInvite = config?.billing?.requireInvite !== false;
+  /**
+   * The egress catalogue.
+   *
+   * Optional like the others: a deployment whose egress is a fixed environment
+   * variable keeps working, and the management routes simply answer 501. When it
+   * is mounted it owns the transport's resolver, so switching egress is a runtime
+   * operation rather than an edit-and-restart.
+   */
+  const proxies =
+    options.proxies ??
+    (typeof config?.proxiesPath === 'string' && config.proxiesPath.length > 0
+      ? new ProxyPool({ path: config.proxiesPath, logger })
+      : undefined);
+  if (proxies !== undefined && typeof transport?.setResolver === 'function') {
+    // The resolver reads the pool on every request, so `setLive` takes effect
+    // without a restart and a failed candidate is never used behind an
+    // operator's back.
+    transport.setResolver(async () => (await proxies.current()).url);
+  }
   // Console reads of the usage endpoint share this cache. Anthropic rate-limits
   // usage far more tightly than messages and its 429s persist, so an operator
   // clicking Refresh repeatedly must not translate into repeated upstream calls.
   // Token accounting for relayed model traffic. Process memory only: see
   // src/usage.js for why it is not persisted.
   const usageLedger = new UsageLedger();
+  /**
+   * What the relay actually saw on the wire.
+   *
+   * Feeds `/healthz`, which used to answer only "is there a grant file" and so
+   * reported `signedIn: true` for hours after the credential behind it had been
+   * revoked. This records the upstream outcome of real traffic, so liveness
+   * follows the wire instead of the filesystem.
+   */
+  const egressHealth = new EgressHealth();
   /**
    * Remembers each prefix's pieces, so a mismatch can name the piece that moved.
    *
@@ -281,6 +336,15 @@ export function createServer(options) {
    * closed server.
    */
   const inflightProbes = new Set();
+  /**
+   * Charges still being written.
+   *
+   * A charge runs after the response is delivered — the cost is only known from
+   * what the upstream reported — so it is not covered by anything the caller
+   * awaits. Tracking it lets `dispose()` wait, which is what stops a shutdown
+   * from dropping a charge that a customer has already been served for.
+   */
+  const inflightCharges = new Set();
   let closing = false;
 
   const headroomOf = (accountId) => {
@@ -455,6 +519,174 @@ export function createServer(options) {
     }
   };
 
+  /**
+   * Charge one relayed call to the user who made it.
+   *
+   * The figure is the API-equivalent value of the call from `pricing.costOf`,
+   * converted to micro-dollars, then priced through the user's plan so a call
+   * that crosses the included allowance is split rather than charged wholly at
+   * one rate.
+   *
+   * Three things are deliberately skipped rather than billed at zero:
+   *
+   * - No ledger, no identity, or the bootstrap bearer: there is nobody to charge.
+   *   The legacy bearer is the operator's own credential and billing them for
+   *   their own traffic would be meaningless.
+   * - A model the price table does not know: `costOf` returns `undefined`, and
+   *   inventing a zero would quietly understate the bill. The console reports
+   *   unpriced models instead.
+   * - A call that reported no usage at all: the observer returns nothing, which
+   *   is what a broken or empty stream looks like.
+   *
+   * @param accounting - the observer's totals for one call.
+   * @param userId - the user the token identified, if any.
+   * @param accountId - the subscription that served it, if any.
+   */
+  /**
+   * Start charging one relayed call, and track it until it settles.
+   *
+   * The caller does not await this: the response has already been delivered, so
+   * nothing on the wire waits for it. `dispose()` does await it, because a
+   * shutdown that dropped a charge would leave the ledger short for a call the
+   * customer was already served.
+   * @param accounting - the observer's totals for one call.
+   * @param userId - the user the token identified, if any.
+   * @param accountId - the subscription that served it, if any.
+   */
+  const chargeForCall = (accounting, userId, accountId) => {
+    const pending = chargeForCallNow(accounting, userId, accountId);
+    inflightCharges.add(pending);
+    pending.finally(() => inflightCharges.delete(pending));
+    return pending;
+  };
+
+  /**
+   * Write one call's charge to the ledger.
+   *
+   * @param accounting - the observer's totals for one call.
+   * @param userId - the user the token identified, if any.
+   * @param accountId - the subscription that served it, if any.
+   */
+  const chargeForCallNow = async (accounting, userId, accountId) => {
+    if (billing === undefined || accounting === undefined) return;
+    if (typeof userId !== 'string' || userId.length === 0) return;
+    if (userId === LEGACY_USER_ID) return;
+    const listMicros = toMicros(costOf(accounting, accounting.model));
+    if (listMicros === undefined || listMicros === 0) return;
+    try {
+      // Grant the monthly allowance before pricing the call, so a customer's
+      // first request of a period lands inside it instead of being billed as
+      // overage and then credited.
+      await billing.ensurePeriodGrant(userId);
+      const subscription = await billing.subscriptionOf(userId);
+      const plan = planFor(subscription.planId);
+      const periodKey = periodKeyFor(subscription.since);
+      const spent = await billing.spentInPeriod(userId, periodKey);
+      const priced = priceCall(listMicros, spent, plan);
+      if (priced.chargedMicros <= 0) return;
+      await billing.record({
+        kind: 'charge',
+        amountMicros: -priced.chargedMicros,
+        userId,
+        ...(accountId === null ? {} : { accountId }),
+        ...(accounting.model === undefined ? {} : { model: accounting.model }),
+        periodKey,
+        // The list figure goes in the note so an operator reading the ledger can
+        // see what was charged versus what the traffic was worth.
+        note: priced.overageMicros > 0
+          ? `list ${formatMicros(priced.listMicros)}, overage ${formatMicros(priced.overageMicros)}`
+          : `list ${formatMicros(priced.listMicros)}`,
+      });
+    } catch (error) {
+      // Bookkeeping must not fail a served request: the tokens are already spent
+      // upstream whatever happens here.
+      logger.warn('could not charge user %s for a call: %s', userId, String(error?.message ?? error));
+    }
+  };
+
+  /**
+   * Redeem an invite and issue a token.
+   *
+   * This is the one unauthenticated write on the server, so it is written to be
+   * boring: fixed-size body, one lookup, one mutation, one token back.
+   *
+   * Three refusals, all with the same shape and none of them distinguishing
+   * "bad code" from "no such code":
+   *
+   * - `404` when no usable invite matches. A caller must not be able to tell an
+   *   expired code from one that never existed.
+   * - `403` when the deployment requires an invite and this one does not permit
+   *   registration (only reachable if `requireInvite` is off and the body carries
+   *   no code — see below).
+   * - `503` when the pieces this route needs are not mounted.
+   *
+   * The token is revealed exactly once, here. Nothing logs it.
+   * @param req - the incoming request.
+   * @param res - the response.
+   */
+  const register = async (req, res) => {
+    if (users === undefined || invites === undefined) {
+      sendJson(res, 503, {
+        error: 'registration is not available on this server',
+        code: 'REGISTRATION_UNAVAILABLE',
+      });
+      return;
+    }
+    const payload = await readJson(req, res, 8 * 1024);
+    if (payload === undefined) return;
+
+    const code = typeof payload?.code === 'string' ? payload.code.trim() : '';
+    const name = typeof payload?.name === 'string' ? payload.name.trim() : '';
+    if (name.length === 0) {
+      sendJson(res, 400, { error: 'a name is required', code: 'INVALID_NAME' });
+      return;
+    }
+
+    let invite;
+    if (code.length === 0) {
+      // Only a deployment that has explicitly dropped the invite requirement
+      // admits a caller without one. The default is to refuse: the relay spends a
+      // shared subscription, so an open door is a way to drain it.
+      if (requireInvite) {
+        sendJson(res, 400, { error: 'an invitation code is required', code: 'INVITE_REQUIRED' });
+        return;
+      }
+    } else {
+      try {
+        invite = await invites.redeem(code);
+      } catch (error) {
+        logger.warn('could not redeem an invite: %s', String(error?.message ?? error));
+        sendJson(res, 500, { error: 'the invite file could not be read', code: 'INVITES_UNAVAILABLE' });
+        return;
+      }
+      if (invite === undefined) {
+        // One message for every failure mode: expired, used, disabled, unknown.
+        sendJson(res, 404, { error: 'that invitation code is not usable', code: 'INVALID_INVITE' });
+        return;
+      }
+    }
+
+    try {
+      // A registrant starts on the default plan with no funds. The operator tops
+      // them up, or the plan's allowance is what they get; either way the money
+      // side is a deliberate act, not a default.
+      const { user, token } = await users.create({ name, role: 'client' });
+      if (invite !== undefined) {
+        logger.info('registered user %s with invite %s', user.id, invite.id);
+      } else {
+        logger.info('registered user %s without an invite', user.id);
+      }
+      sendJson(res, 200, { ok: true, user, token });
+    } catch (error) {
+      if (error instanceof UsersError) {
+        sendJson(res, 400, { error: error.message, code: error.code });
+        return;
+      }
+      logger.warn('could not create a registered user: %s', String(error?.message ?? error));
+      sendJson(res, 500, { error: 'the user file could not be written', code: 'USERS_WRITE_FAILED' });
+    }
+  };
+
   /** Read the user list, or an empty list when the directory is unusable. */
   const userList = async () => {
     if (users === undefined) return [];
@@ -464,6 +696,20 @@ export function createServer(options) {
       logger.warn('could not read the user directory: %s', String(error?.message ?? error));
       return [];
     }
+  };
+
+  /**
+   * The live egress, as a name a human reads.
+   *
+   * A managed pool reports the selected candidate's name (or `direct`); a
+   * deployment with a fixed `PROXY_URL` reports the mode. Both are one string so
+   * the console does not have to know which shape it is looking at.
+   * @returns the egress label.
+   */
+  const currentEgressLabel = async () => {
+    if (proxies !== undefined) return (await proxies.current()).name ?? 'direct';
+    const mode = typeof transport.currentMode === 'function' ? await transport.currentMode() : transport.mode;
+    return mode === 'direct' ? 'direct' : 'proxy';
   };
 
   /**
@@ -548,6 +794,19 @@ export function createServer(options) {
             (page === 'accounts' || page === 'users' || page === 'overview') && accounts !== undefined
               ? await accounts.list().catch(() => [])
               : [],
+          // The Billing page states whether the balance gates the relay, because
+          // an operator reading a negative balance needs to know whether it is
+          // currently stopping anyone.
+          billingEnforce,
+          // The Overview puts the live egress on the first screen: it is a
+          // runtime choice now, and an operator debugging a network problem
+          // should not have to know which page to open.
+          ...(page === 'overview'
+            ? {
+                egress: await currentEgressLabel(),
+                credentialRefused: egressHealth.credentialRefused(),
+              }
+            : {}),
         }),
       );
       return;
@@ -860,6 +1119,342 @@ export function createServer(options) {
       return;
     }
 
+    // --- proxies ---------------------------------------------------------------
+    // The deployment's own egress. Reading is monitoring; every mutation changes
+    // where traffic leaves from, so all of it sits behind the console session.
+
+    if (pathname === `${ADMIN_PREFIX}/api/proxies` && req.method === 'GET') {
+      await api(async () => {
+        if (proxies === undefined) {
+          sendJson(res, 501, { error: 'proxy management is not mounted on this server', code: 'PROXIES_UNAVAILABLE' });
+          return;
+        }
+        const listed = await proxies.list();
+        sendJson(res, 200, {
+          ok: true,
+          // What the next request will actually use, which is not necessarily
+          // the startup configuration any more.
+          currentMode: typeof transport.currentMode === 'function' ? await transport.currentMode() : transport.mode,
+          ...listed,
+        });
+      })();
+      return;
+    }
+
+    if (pathname === `${ADMIN_PREFIX}/api/proxies` && req.method === 'POST') {
+      await api(async () => {
+        if (proxies === undefined) {
+          sendJson(res, 501, { error: 'proxy management is not mounted on this server', code: 'PROXIES_UNAVAILABLE' });
+          return;
+        }
+        const payload = await readJson(req, res, 8 * 1024);
+        if (payload === undefined) return;
+        try {
+          const proxy = await proxies.add({ name: payload?.name, url: payload?.url });
+          sendJson(res, 200, { ok: true, proxy });
+        } catch (error) {
+          if (error instanceof ProxyPoolError) {
+            sendJson(res, error.code === 'DUPLICATE' ? 409 : 400, { error: error.message, code: error.code });
+            return;
+          }
+          throw error;
+        }
+      })();
+      return;
+    }
+
+    // Select the live egress. `name: null` means direct, which is a real choice
+    // and not the absence of one.
+    if (pathname === `${ADMIN_PREFIX}/api/proxies/live` && req.method === 'POST') {
+      await api(async () => {
+        if (proxies === undefined) {
+          sendJson(res, 501, { error: 'proxy management is not mounted on this server', code: 'PROXIES_UNAVAILABLE' });
+          return;
+        }
+        const payload = await readJson(req, res, 8 * 1024);
+        if (payload === undefined) return;
+        try {
+          await proxies.setLive(payload?.name === undefined ? null : payload.name);
+          sendJson(res, 200, {
+            ok: true,
+            currentMode: typeof transport.currentMode === 'function' ? await transport.currentMode() : transport.mode,
+            ...(await proxies.list()),
+          });
+        } catch (error) {
+          if (error instanceof ProxyPoolError) {
+            const status = error.code === 'UNKNOWN_PROXY' ? 404 : 400;
+            sendJson(res, status, { error: error.message, code: error.code });
+            return;
+          }
+          throw error;
+        }
+      })();
+      return;
+    }
+
+    // Check every candidate (or one, by name). The check makes a real request
+    // through each candidate in turn, so it touches the network — but with no
+    // credential attached and a target that costs nothing.
+    if (pathname === `${ADMIN_PREFIX}/api/proxies/check` && req.method === 'POST') {
+      await api(async () => {
+        if (proxies === undefined) {
+          sendJson(res, 501, { error: 'proxy management is not mounted on this server', code: 'PROXIES_UNAVAILABLE' });
+          return;
+        }
+        const payload = await readJson(req, res, 8 * 1024);
+        if (payload === undefined) return;
+        const listed = await proxies.list();
+        const wanted =
+          typeof payload?.name === 'string' && payload.name.length > 0
+            ? listed.proxies.filter((proxy) => proxy.name === payload.name)
+            : listed.proxies.filter((proxy) => proxy.disabled !== true);
+        if (wanted.length === 0) {
+          sendJson(res, 404, { error: 'no proxy matched that name', code: 'UNKNOWN_PROXY' });
+          return;
+        }
+        const results = [];
+        for (const proxy of wanted) {
+          const outcome = await checkProxy({ url: proxy.url, request: config.proxyCheckRequest });
+          await proxies.recordCheck(proxy.name, outcome);
+          results.push({ name: proxy.name, ...outcome });
+        }
+        // A live proxy that just crossed the threshold hands over on its own,
+        // rather than waiting for the operator to notice.
+        const promoted = await proxies.failover();
+        sendJson(res, 200, {
+          ok: true,
+          results,
+          ...(promoted === undefined ? {} : { failedOverTo: promoted }),
+          ...(await proxies.list()),
+        });
+      })();
+      return;
+    }
+
+    const proxyRoute = /^\/admin\/api\/proxies\/([^/]+)$/.exec(pathname);
+    if (proxyRoute !== null && (req.method === 'PATCH' || req.method === 'DELETE')) {
+      const name = decodeURIComponent(proxyRoute[1]);
+      await api(async () => {
+        if (proxies === undefined) {
+          sendJson(res, 501, { error: 'proxy management is not mounted on this server', code: 'PROXIES_UNAVAILABLE' });
+          return;
+        }
+        try {
+          if (req.method === 'DELETE') {
+            await proxies.remove(name);
+            sendJson(res, 200, { ok: true, ...(await proxies.list()) });
+            return;
+          }
+          const payload = await readJson(req, res, 8 * 1024);
+          if (payload === undefined) return;
+          const proxy = await proxies.setDisabled(name, payload?.disabled);
+          sendJson(res, 200, { ok: true, proxy, ...(await proxies.list()) });
+        } catch (error) {
+          if (error instanceof ProxyPoolError) {
+            const status = error.code === 'UNKNOWN_PROXY' ? 404 : 400;
+            sendJson(res, status, { error: error.message, code: error.code });
+            return;
+          }
+          throw error;
+        }
+      })();
+      return;
+    }
+
+    // --- billing ---------------------------------------------------------------
+    // Operator-side money management. Reading a statement is what the console
+    // needs; every mutation here is an operator act with no customer-facing
+    // equivalent, which is why they all sit behind the console session gate.
+
+    if (pathname === `${ADMIN_PREFIX}/api/billing` && req.method === 'GET') {
+      await api(async () => {
+        if (billing === undefined) {
+          sendJson(res, 501, { error: 'billing is not mounted on this server', code: 'BILLING_UNAVAILABLE' });
+          return;
+        }
+        const list = await userList();
+        const statements = [];
+        for (const user of list) {
+          if (user.legacy) continue;
+          statements.push(await billing.statementOf(user.id).catch(() => undefined));
+        }
+        sendJson(res, 200, {
+          ok: true,
+          enforce: billingEnforce,
+          // The catalogue travels with the list so the console does not carry a
+          // second copy that could disagree with what the server charges.
+          plans: Object.values(PLANS),
+          users: statements.filter((statement) => statement !== undefined),
+        });
+      })();
+      return;
+    }
+
+    // One user's statement plus their recent entries: what an operator reads when
+    // a customer disputes a charge.
+    const billingRoute = /^\/admin\/api\/billing\/([^/]+)$/.exec(pathname);
+    if (billingRoute !== null && req.method === 'GET') {
+      const id = decodeURIComponent(billingRoute[1]);
+      await api(async () => {
+        if (billing === undefined) {
+          sendJson(res, 501, { error: 'billing is not mounted on this server', code: 'BILLING_UNAVAILABLE' });
+          return;
+        }
+        const statement = await billing.statementOf(id);
+        const all = await billing.entries();
+        // Bounded: a long-lived account can have thousands of entries, and the
+        // console only renders the tail. The statement carries the totals, so
+        // truncation here loses no figure the page shows.
+        const entries = all.filter((entry) => entry.userId === id).slice(-200);
+        sendJson(res, 200, { ok: true, statement, entries });
+      })();
+      return;
+    }
+
+    if (pathname === `${ADMIN_PREFIX}/api/billing/topup` && req.method === 'POST') {
+      await api(async () => {
+        if (billing === undefined) {
+          sendJson(res, 501, { error: 'billing is not mounted on this server', code: 'BILLING_UNAVAILABLE' });
+          return;
+        }
+        const payload = await readJson(req, res, 8 * 1024);
+        if (payload === undefined) return;
+        const userId = typeof payload?.userId === 'string' ? payload.userId.trim() : '';
+        if (userId.length === 0) {
+          sendJson(res, 400, { error: 'a userId is required', code: 'INVALID_USER' });
+          return;
+        }
+        // A top-up for a user who does not exist would be money in a ledger
+        // nobody can spend; refuse it where the mistake is visible.
+        if (users !== undefined) {
+          const known = (await userList()).some((user) => user.id === userId);
+          if (!known) {
+            sendJson(res, 404, { error: 'that user does not exist', code: 'UNKNOWN_USER' });
+            return;
+          }
+        }
+        try {
+          const entry = await billing.record({
+            kind: 'topup',
+            amountMicros: payload?.amountMicros,
+            userId,
+            note: payload?.note,
+          });
+          const statement = await billing.statementOf(userId);
+          sendJson(res, 200, { ok: true, entry, statement });
+        } catch (error) {
+          if (error instanceof BillingError) {
+            sendJson(res, 400, { error: error.message, code: error.code });
+            return;
+          }
+          throw error;
+        }
+      })();
+      return;
+    }
+
+    const planRoute = /^\/admin\/api\/billing\/([^/]+)\/plan$/.exec(pathname);
+    if (planRoute !== null && req.method === 'POST') {
+      const id = decodeURIComponent(planRoute[1]);
+      await api(async () => {
+        if (billing === undefined) {
+          sendJson(res, 501, { error: 'billing is not mounted on this server', code: 'BILLING_UNAVAILABLE' });
+          return;
+        }
+        const payload = await readJson(req, res, 8 * 1024);
+        if (payload === undefined) return;
+        try {
+          await billing.setPlan(id, payload?.planId);
+          // Whatever the new plan carries for this period is owed immediately,
+          // not on the next request: an operator who upgrades someone expects the
+          // console to show the credit they just granted.
+          await billing.ensurePeriodGrant(id);
+          sendJson(res, 200, { ok: true, statement: await billing.statementOf(id) });
+        } catch (error) {
+          if (error instanceof BillingError) {
+            const status = error.code === 'UNKNOWN_PLAN' ? 400 : 400;
+            sendJson(res, status, { error: error.message, code: error.code });
+            return;
+          }
+          throw error;
+        }
+      })();
+      return;
+    }
+
+    // --- invites ---------------------------------------------------------------
+    if (pathname === `${ADMIN_PREFIX}/api/invites` && req.method === 'GET') {
+      await api(async () => {
+        if (invites === undefined) {
+          sendJson(res, 501, { error: 'invitations are not mounted on this server', code: 'INVITES_UNAVAILABLE' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, invites: await invites.list() });
+      })();
+      return;
+    }
+
+    if (pathname === `${ADMIN_PREFIX}/api/invites` && req.method === 'POST') {
+      await api(async () => {
+        if (invites === undefined) {
+          sendJson(res, 501, { error: 'invitations are not mounted on this server', code: 'INVITES_UNAVAILABLE' });
+          return;
+        }
+        const payload = await readJson(req, res, 8 * 1024);
+        if (payload === undefined) return;
+        try {
+          const { invite, code } = await invites.create({
+            label: payload?.label,
+            maxUses: payload?.maxUses,
+            expiresAt: payload?.expiresAt,
+          });
+          // The only reveal, same contract as a user token.
+          sendJson(res, 200, { ok: true, invite, code });
+        } catch (error) {
+          if (error instanceof InvitesError) {
+            sendJson(res, 400, { error: error.message, code: error.code });
+            return;
+          }
+          throw error;
+        }
+      })();
+      return;
+    }
+
+    const inviteRoute = /^\/admin\/api\/invites\/([^/]+)$/.exec(pathname);
+    if (inviteRoute !== null && (req.method === 'PATCH' || req.method === 'DELETE')) {
+      const id = decodeURIComponent(inviteRoute[1]);
+      await api(async () => {
+        if (invites === undefined) {
+          sendJson(res, 501, { error: 'invitations are not mounted on this server', code: 'INVITES_UNAVAILABLE' });
+          return;
+        }
+        if (req.method === 'DELETE') {
+          const removed = await invites.remove(id);
+          if (!removed) {
+            sendJson(res, 404, { error: 'that invite does not exist', code: 'UNKNOWN_INVITE' });
+            return;
+          }
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        const payload = await readJson(req, res, 8 * 1024);
+        if (payload === undefined) return;
+        try {
+          const invite = await invites.setDisabled(id, payload?.disabled);
+          sendJson(res, 200, { ok: true, invite });
+        } catch (error) {
+          if (error instanceof InvitesError) {
+            const status = error.code === 'UNKNOWN_INVITE' ? 404 : 400;
+            sendJson(res, status, { error: error.message, code: error.code });
+            return;
+          }
+          throw error;
+        }
+      })();
+      return;
+    }
+
     // --- users -----------------------------------------------------------------
     if (pathname === `${ADMIN_PREFIX}/api/users` && req.method === 'GET') {
       await api(async () => {
@@ -1127,18 +1722,81 @@ export function createServer(options) {
       const pathname = url.pathname;
 
       // Liveness is the only unauthenticated route.
+      //
+      // Four facts, and the fourth is the one this route used to lack:
+      //
+      //   grantPresent      a grant file parses
+      //   grantUsable       it is not past its expiry, and the credential has not
+      //                     been refused by the upstream
+      //   egress            the last relayed call reached Anthropic
+      //   current           that observation is recent, not from an hour ago
+      //
+      // The status code follows `ok`, which is false only when the deployment
+      // cannot serve: no grant, or a credential the upstream is refusing. A
+      // container that answers 200 while every request 401s is the failure this
+      // route was rewritten to stop reporting.
       if (pathname === '/healthz') {
         // The deployment's own liveness is defined by its default account: a
         // caller cannot name an account here, and reporting every account's
         // state would leak the account list to an unauthenticated probe.
-        let signedIn = false;
+        let grantPresent = false;
+        let expiresAt = null;
         try {
           const store = storeFor(null);
-          signedIn = store !== undefined && (await store.read()) !== undefined;
+          const grant = store === undefined ? undefined : await store.read();
+          grantPresent = grant !== undefined;
+          expiresAt = typeof grant?.expires === 'number' ? grant.expires : null;
         } catch {
-          signedIn = false;
+          grantPresent = false;
         }
-        sendJson(res, 200, { ok: true, signedIn, mode: transport.mode });
+        const egress = egressHealth.snapshot();
+        // A grant past its expiry is not usable, whatever the file says: the
+        // refresh token may still revive it, but nothing serves right now.
+        const expired = expiresAt !== null && expiresAt <= Date.now();
+        const grantUsable = grantPresent && !expired && !egress.credentialRefused;
+        const ok = grantUsable;
+        sendJson(res, ok ? 200 : 503, {
+          ok,
+          signedIn: grantPresent,
+          // Reported separately from `signedIn` because they mean different
+          // things and an operator acting on the wrong one wastes the outage.
+          grantUsable,
+          expired,
+          credentialRefused: egress.credentialRefused,
+          ...(egress.lastRelay === undefined ? {} : { lastRelay: egress.lastRelay }),
+          // The *live* egress, which a resolver can change at runtime; the
+          // startup configuration would go stale the moment someone switched.
+          mode: typeof transport.currentMode === 'function' ? await transport.currentMode() : transport.mode,
+        });
+        return;
+      }
+
+      // Public registration. Handled before the bearer gate because a person
+      // signing up has no token yet — that is the whole point of the route.
+      //
+      // It is deliberately narrow: it reads one JSON body, redeems one invite,
+      // and issues one token. There is nothing here an unauthenticated caller can
+      // read back, and the only thing they learn on failure is "that code cannot
+      // be used".
+      if (pathname === '/register' && req.method === 'POST') {
+        await register(req, res);
+        return;
+      }
+
+      // Public plan catalogue: what a customer can buy. No secrets in it, and the
+      // sign-up page needs it before any token exists.
+      if (pathname === '/plans' && req.method === 'GET') {
+        sendJson(res, 200, {
+          ok: true,
+          plans: Object.values(PLANS).map((plan) => ({
+            id: plan.id,
+            name: plan.name,
+            priceMicros: plan.priceMicros,
+            creditMicros: plan.creditMicros,
+            includedMicros: plan.includedMicros,
+            overageMultiplier: plan.overageMultiplier,
+          })),
+        });
         return;
       }
 
@@ -1165,8 +1823,7 @@ export function createServer(options) {
         return;
       }
 
-      if (pathname === '/login/start' && req.method === 'POST') {
-        const attempt = sessions.create();
+      if (pathname === '/login/start' && req.method === 'POST') {        const attempt = sessions.create();
         sendJson(res, 200, { id: attempt.id, url: attempt.url, expiresAt: attempt.expiresAt });
         return;
       }
@@ -1251,6 +1908,48 @@ export function createServer(options) {
       }
 
       // Everything else is a relay.
+
+      // The money gate, before any work is done on the caller's behalf.
+      //
+      // `billingEnforce` is off unless the operator turned it on, so an existing
+      // deployment keeps serving exactly as it did; with it on, a customer whose
+      // balance has gone negative is refused here rather than after the upstream
+      // has already spent the tokens. 402 rather than 403: the request is
+      // well-formed and the token is valid, and "payment required" is the one
+      // status that tells a client what to do about it.
+      //
+      // The bootstrap bearer is exempt. It is the operator's own credential, and
+      // metering the operator's own traffic would be a lock-out waiting to happen.
+      if (billingEnforce && billing !== undefined && identity !== undefined && identity.id !== LEGACY_USER_ID) {
+        let maySpend = true;
+        try {
+          // Grant this period's allowance first: a customer who is out of money
+          // but whose plan credit has not been issued yet is owed that credit,
+          // and refusing them before issuing it would be wrong until the next
+          // request.
+          await billing.ensurePeriodGrant(identity.id);
+          maySpend = await billing.maySpend(identity.id);
+        } catch (error) {
+          // A ledger that cannot be read must not become an outage for everyone.
+          // Fail open on the *gate* and loud in the log: the charge path will
+          // also fail, so the discrepancy is visible to the operator rather than
+          // hidden behind a blanket refusal.
+          logger.error('could not read the billing ledger, allowing the request: %s', String(error?.message ?? error));
+          maySpend = true;
+        }
+        if (!maySpend) {
+          const statement = await billing.statementOf(identity.id).catch(() => undefined);
+          sendJson(res, 402, {
+            error: 'this account is out of credit; add funds to continue',
+            code: 'PAYMENT_REQUIRED',
+            ...(statement === undefined
+              ? {}
+              : { balanceMicros: statement.balanceMicros, planId: statement.planId }),
+          });
+          return;
+        }
+      }
+
       await relay(req, res, {
         config,
         transport,
@@ -1273,6 +1972,20 @@ export function createServer(options) {
         // Owned by this closure; the relay only reads them.
         cacheDiagnostics,
         prefixTracker,
+        // The charge hook: the ledger belongs to this closure and `relay` is
+        // module-level, so the callback is handed over rather than closed over.
+        chargeForCall,
+        observeEgress: (status, errorCode) => egressHealth.observe(status, errorCode),
+        noteEgressFailure: async (errorCode) => {
+          if (proxies === undefined) return;
+          const live = await proxies.current();
+          // Nothing to attribute a failure to on direct egress: there is no
+          // candidate, and a broken direct path is a host problem rather than a
+          // proxy the pool could switch away from.
+          if (live.name === null) return;
+          await proxies.recordCheck(live.name, { ok: false, error: errorCode });
+          await proxies.failover();
+        },
         // Needed to validate a client-named account; undefined on a
         // single-grant deployment, where the header can only name the default.
         accounts,
@@ -1296,6 +2009,24 @@ export function createServer(options) {
     // memoizes its file, so a separate instance would write a change the
     // running server never sees.
     accounts,
+    // The money ledger and the invite directory this server actually holds, for
+    // the same reason as `accounts`: a caller must mutate *this* instance, not a
+    // second one over the same files.
+    billing,
+    invites,
+    /**
+     * Wait for charges that are still being written.
+     *
+     * Tests need this between "the call returned" and "reload the ledger": the
+     * charge is deliberately not awaited by the response, so a test that reads
+     * the statement immediately would otherwise race it. It is also what a
+     * graceful shutdown uses, via `dispose()`.
+     */
+    async drainCharges() {
+      while (inflightCharges.size > 0) {
+        await Promise.allSettled([...inflightCharges]);
+      }
+    },
     async dispose() {
       // Refuse new probes, then let the running ones settle: a probe that
       // touches the grant volume after the caller has moved on is a leak, and
@@ -1305,6 +2036,10 @@ export function createServer(options) {
       // Bookkeeping writes (lastUsedAt) are fire-and-forget by design; wait for
       // them before the caller removes the volume they land on.
       if (accounts !== undefined) await accounts.drain();
+      // Same reasoning for the charges started by a relayed call: they run after
+      // the response has been delivered, so a shutdown that did not wait would
+      // drop a customer's charge and leave the ledger short.
+      await Promise.allSettled([...inflightCharges]);
       await new Promise((resolve) => server.close(() => resolve()));
     },
   };
@@ -1394,6 +2129,15 @@ async function relay(req, res, ctx) {
     // module-level function and cannot see `createServer`'s locals.
     cacheDiagnostics,
     prefixTracker,
+    // The charge hook, for the same reason: `createServer` owns the ledger and
+    // this function is module-level, so the callback arrives through `ctx`.
+    chargeForCall,
+    // Records what the upstream answered, so `/healthz` reflects the wire rather
+    // than the filesystem.
+    observeEgress,
+    // Records a connection-level failure against the live egress, and hands over
+    // when it has failed often enough.
+    noteEgressFailure,
   } = ctx;
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
   const target = upstreamFor(url.pathname, url.search, ctx.hosts ?? {});
@@ -1555,6 +2299,15 @@ async function relay(req, res, ctx) {
     });
   } catch (error) {
     logger.warn('%s %s failed: %s', req.method, target.pathname, String(error));
+    // No response arrived at all: report the local failure rather than a status,
+    // so `lastRelay.errorCode` can distinguish "the network is down" from "the
+    // upstream said no".
+    observeEgress?.(undefined, String(error?.code ?? error?.message ?? error));
+    // A connection-level failure is the strongest evidence an egress is broken —
+    // far stronger than a scheduled check, because it is real traffic. Recording
+    // it against the live candidate is what lets failover react to an outage
+    // instead of waiting for an operator to press a button.
+    await noteEgressFailure(String(error?.code ?? error?.message ?? error));
     sendJson(res, 502, { error: `the upstream request failed: ${String(error?.message ?? error)}` });
     return;
   }
@@ -1567,6 +2320,10 @@ async function relay(req, res, ctx) {
   {
     const requestId = upstream.headers?.['request-id'] ?? upstream.headers?.['x-request-id'];
     const retry = upstream.headers?.['x-should-retry'];
+    // The wire is the only authority on whether the credential still works, so
+    // every relayed call reports its outcome. `/healthz` reads this instead of
+    // guessing from the presence of a file.
+    observeEgress?.(upstream.statusCode);
     // Keep 2xx out of the default log: a busy session would drown it. Anything
     // the caller will see as a failure is worth a line at info level or above.
     const level = upstream.statusCode >= 500 ? 'error' : upstream.statusCode >= 400 ? 'warn' : 'debug';
@@ -1711,6 +2468,21 @@ async function relay(req, res, ctx) {
         // by a prefix change.
         logger.debug('cache prefix first seen for %s', cacheIdentity);
       }
+
+      // Charge the customer, last in this block.
+      //
+      // Order matters twice over. The cost is only known from what Anthropic
+      // reported in `accounting`, so this cannot run before the stream is read.
+      // And it must not sit *between* the ledger write and the diagnostics log
+      // above: `chargeForCall` awaits file I/O, and a single `await` there
+      // pushed the prefix report past the point a caller's response had already
+      // finished — which is a real regression, not a test artefact (the
+      // cache-observability suite caught it).
+      //
+      // Not awaited: the response is already complete by the time this runs, so
+      // making the caller wait on a bookkeeping write would delay nothing that
+      // is still on the wire. Failures are reported by `chargeForCall` itself.
+      chargeForCall?.(accounting, identity?.id, typeof serving === 'string' ? serving : null);
     }
   }
 }

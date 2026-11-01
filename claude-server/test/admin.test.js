@@ -14,7 +14,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { ADMIN_COOKIE, AdminSessions, cookieOf, renderConsolePage, renderLockPage } from '../src/admin.js';
+import {
+  ADMIN_COOKIE,
+  AdminSessions,
+  CONSOLE_PAGES,
+  cookieOf,
+  renderConsolePage,
+  renderLockPage,
+} from '../src/admin.js';
 import { UserDirectory } from '../src/users.js';
 
 const BEARER = 'b'.repeat(48);
@@ -734,12 +741,79 @@ test('the status api reports mode and sign-in state', async () => {
   }
 });
 
-test('/healthz stays minimal and unauthenticated', async () => {
+test('/healthz stays unauthenticated and leaks nothing sensitive', async () => {
+  // `expires: 1` is a grant that is present but long past its expiry. That is
+  // exactly the state the old check called healthy, so it is the state this test
+  // pins: present, not usable, and reported as such.
   const s = await makeServer({ grant: { access: 'a', refresh: 'r', expires: 1 } });
   try {
     const res = await fetch(`${s.base}/healthz`);
+    const body = await res.json();
+    // A grant file that cannot serve is not liveness.
+    assert.equal(res.status, 503);
+    assert.equal(body.ok, false);
+    assert.equal(body.signedIn, true, 'the file is still there');
+    assert.equal(body.grantUsable, false);
+    assert.equal(body.expired, true);
+    // Nothing about tokens, paths, or the account list.
+    assert.equal(JSON.stringify(body).includes('access'), false);
+    assert.equal(JSON.stringify(body).includes('grant.json'), false);
+  } finally {
+    await s.close();
+  }
+});
+
+test('/healthz reports a usable grant as healthy', async () => {
+  const s = await makeServer({
+    grant: { access: 'a', refresh: 'r', expires: Date.now() + 86_400_000 },
+  });
+  try {
+    const res = await fetch(`${s.base}/healthz`);
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { ok: true, signedIn: true, mode: 'proxy' });
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.grantUsable, true);
+    assert.equal(body.expired, false);
+    assert.equal(body.credentialRefused, false);
+  } finally {
+    await s.close();
+  }
+});
+
+test('/healthz turns unhealthy once the upstream refuses the credential', async () => {
+  // The failure the old route could not see: the file is fine and the token is
+  // not, so the only evidence is what the wire answered.
+  const s = await makeServer({
+    grant: { access: 'sk-ant-oat01-T', refresh: 'r', expires: Date.now() + 86_400_000 },
+    transportOverride: {
+      mode: 'proxy',
+      async request() {
+        return {
+          statusCode: 401,
+          headers: { 'request-id': 'req_401' },
+          body: (async function* () {})(),
+        };
+      },
+      async fetch() {
+        return new Response('{}', { status: 401 });
+      },
+      async dispose() {},
+    },
+  });
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await fetch(`${s.base}/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${BEARER}` },
+        body: JSON.stringify({ model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] }),
+      });
+    }
+    const res = await fetch(`${s.base}/healthz`);
+    const body = await res.json();
+    assert.equal(body.credentialRefused, true, 'two 401s in a row mean the credential is refused');
+    assert.equal(body.grantUsable, false);
+    assert.equal(res.status, 503);
+    assert.equal(body.lastRelay.status, 401);
   } finally {
     await s.close();
   }
@@ -896,9 +970,20 @@ test('every console page renders without throwing', () => {
     accounts: [accountRow({ id: 'default', default: true })],
     usage: { totals: { calls: 0 }, byModel: [], recent: [] },
   };
-  for (const page of ['overview', 'accounts', 'users', 'usage', 'models']) {
+  // Every page in the navigation, discovered from the registry rather than
+  // listed here: a page added to the sidebar but forgotten in this test would be
+  // a 500 nobody noticed until an operator opened it.
+  const pages = CONSOLE_PAGES.map((entry) => entry.id);
+  assert.ok(pages.length >= 7, 'the console should expose every page it ships');
+  for (const page of pages) {
     const html = renderConsolePage({ page, ...options });
     assert.ok(html.length > 500, `${page} should render a full page`);
     assert.match(html, /<html/, `${page} should be a document`);
+    // The active marker proves the sidebar knows this page exists, which catches
+    // a page added to CONSOLE_PAGES but not to the renderer.
+    assert.ok(
+      html.includes('aria-current="page"'),
+      `${page} should mark itself active in the sidebar`,
+    );
   }
 });

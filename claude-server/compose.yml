@@ -59,6 +59,23 @@ services:
       # put users on a different volume from the grant. Created on first use, so
       # an unwritable path breaks user management without breaking the relay.
       USERS_PATH: ${USERS_PATH:-/data/users.json}
+      # Invitation codes and the money ledger. Both default to siblings of the
+      # grant, so an upgraded deployment needs no new volume and no migration;
+      # each is created on first use.
+      INVITES_PATH: ${INVITES_PATH:-/data/invites.json}
+      # The egress catalogue. When present the live proxy is a runtime choice made
+      # on the console's Proxies page, so PROXY_URL becomes a starting point rather
+      # than the only option.
+      PROXIES_PATH: ${PROXIES_PATH:-/data/proxies.json}
+      BILLING_PATH: ${BILLING_PATH:-/data/billing.json}
+      # Whether a negative balance refuses a request. Off by default: this server
+      # was an unmetered relay before it billed anything, and switching enforcement
+      # on silently would strand every existing token at a zero balance. Turn it on
+      # after granting the users their funds.
+      BILLING_ENFORCE: ${BILLING_ENFORCE:-0}
+      # Whether registration needs an invitation code. Only matters while
+      # enforcement is considered; keep it on for any public deployment.
+      BILLING_REQUIRE_INVITE: ${BILLING_REQUIRE_INVITE:-1}
       CLAUDE_CLI_VERSION: ${CLAUDE_CLI_VERSION:-2.1.303}
       # Pinned so the claimed runtime cannot drift with the image.
       STAINLESS_RUNTIME_VERSION: ${STAINLESS_RUNTIME_VERSION:-v22.19.0}

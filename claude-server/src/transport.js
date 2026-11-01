@@ -64,9 +64,11 @@ export class Transport {
   #proxyUrl;
   #agent;
   #agentKey;
+  #resolver;
 
   /**
-   * @param options - mode and proxy URL.
+   * @param options - `mode`, `proxyUrl`, and optionally a `resolve` callback that
+   *   supplies the live proxy at request time (see {@link setResolver}).
    * @throws {TransportError} `PROXY_NOT_CONFIGURED` when proxy mode has no usable URL.
    */
   constructor(options) {
@@ -74,7 +76,12 @@ export class Transport {
     this.#proxyUrl = options.proxyUrl;
     this.#agent = undefined;
     this.#agentKey = undefined;
-    if (this.#mode === 'proxy' && this.#dispatcherUrl() === undefined) {
+    // A deployment that manages its egress supplies a resolver instead of a
+    // fixed URL. The constructor check is skipped for it: the URL it will use is
+    // not known yet, and refusing to start because of that would make the
+    // management feature unusable exactly once — at boot.
+    this.#resolver = typeof options.resolve === 'function' ? options.resolve : undefined;
+    if (this.#resolver === undefined && this.#mode === 'proxy' && this.#dispatcherUrl() === undefined) {
       throw new TransportError(
         'transport mode "proxy" requires a valid proxy URL (for example http://claude-gate:9077); refusing to start with a direct fallback',
         'PROXY_NOT_CONFIGURED',
@@ -82,7 +89,25 @@ export class Transport {
     }
   }
 
-  /** The configured mode. */
+  /**
+   * Install (or clear) the live-proxy resolver.
+   *
+   * The resolver is consulted on every request rather than captured once, which
+   * is what makes `setLive` take effect without a restart. It returns the proxy
+   * origin, or `undefined` for a direct connection.
+   * @param resolve - an async or sync function returning the current origin.
+   */
+  setResolver(resolve) {
+    this.#resolver = typeof resolve === 'function' ? resolve : undefined;
+  }
+
+  /**
+   * The configured mode.
+   *
+   * With a resolver the effective mode can change at runtime, so this reports the
+   * configured one; `currentMode()` reports what the next request will actually
+   * do.
+   */
   get mode() {
     return this.#mode;
   }
@@ -93,9 +118,29 @@ export class Transport {
     return normalizeProxyUrl(this.#proxyUrl);
   }
 
+  /**
+   * The egress the next request will use.
+   *
+   * Under a resolver this reflects the live selection, which is what an operator
+   * needs to see; `mode` alone would report the startup configuration and go
+   * stale the moment someone switched.
+   * @returns 'direct' or 'proxy'.
+   */
+  async currentMode() {
+    if (this.#resolver === undefined) return this.#mode;
+    const origin = await this.#resolveNow();
+    return origin === undefined ? 'direct' : 'proxy';
+  }
+
+  /** Resolve the live proxy origin through the resolver, if any. */
+  async #resolveNow() {
+    if (this.#resolver === undefined) return undefined;
+    const value = await this.#resolver();
+    return normalizeProxyUrl(value);
+  }
+
   /** The dispatcher for the current configuration, or undefined for direct. */
-  #dispatcher() {
-    const normalized = this.#dispatcherUrl();
+  #dispatcher(normalized) {
     if (normalized === undefined) return undefined;
     if (this.#agent === undefined || this.#agentKey !== normalized) {
       const previous = this.#agent;
@@ -120,7 +165,10 @@ export class Transport {
    * @returns the raw undici response.
    */
   async request(url, init) {
-    const dispatcher = this.#dispatcher();
+    // Resolved per request so a live switch applies immediately, and so a stale
+    // dispatcher is replaced rather than reused after the egress moved.
+    const live = await this.#resolveNow();
+    const dispatcher = this.#dispatcher(live ?? this.#dispatcherUrl());
     return await undiciRequest(url, {
       method: init.method ?? 'GET',
       headers: init.headers,

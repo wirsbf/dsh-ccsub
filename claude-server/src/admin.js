@@ -60,6 +60,8 @@ export const CONSOLE_PAGES = [
   { id: 'accounts', path: `${ADMIN_PREFIX}/accounts`, label: 'Accounts' },
   { id: 'users', path: `${ADMIN_PREFIX}/users`, label: 'Users' },
   { id: 'usage', path: `${ADMIN_PREFIX}/usage`, label: 'Usage' },
+  { id: 'proxies', path: `${ADMIN_PREFIX}/proxies`, label: 'Proxies' },
+  { id: 'billing', path: `${ADMIN_PREFIX}/billing`, label: 'Billing' },
   { id: 'models', path: `${ADMIN_PREFIX}/models`, label: 'Models' },
 ];
 
@@ -215,6 +217,10 @@ const ICONS = {
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M2.8 20a6.2 6.2 0 0 1 12.4 0"/><path d="M16 5.2a3 3 0 0 1 0 5.6"/><path d="M17.6 14.4A5.6 5.6 0 0 1 21.2 20"/></svg>',
   usage:
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M22 20H2"/></svg>',
+  proxies:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.4"/><circle cx="18" cy="6" r="2.4"/><circle cx="12" cy="18" r="2.4"/><path d="M8.4 6h7.2"/><path d="M7.4 8.1 10.7 15.7"/><path d="m16.6 8.1-3.3 7.6"/></svg>',
+  billing:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H18a1 1 0 0 1 1 1v2.5"/><path d="M3 7.5V18a2 2 0 0 0 2 2h14a1 1 0 0 0 1-1V10a1 1 0 0 0-1-1H5"/><circle cx="16.5" cy="14.5" r="1.2"/></svg>',
   models:
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 7.5 12 12l9-4.5L12 3Z"/><path d="M3 12.5 12 17l9-4.5"/><path d="M3 17.5 12 22l9-4.5"/></svg>',
   signout:
@@ -238,6 +244,14 @@ const PAGE_META = {
   usage: {
     title: 'Usage',
     subtitle: 'Tokens consumed by relayed traffic since this process started.',
+  },
+  proxies: {
+    title: 'Proxies',
+    subtitle: 'The egress this deployment uses, the candidates it could use, and the evidence for both.',
+  },
+  billing: {
+    title: 'Billing',
+    subtitle: 'Balances, plans, and the ledger every charge is written to.',
   },
   models: {
     title: 'Models',
@@ -479,6 +493,16 @@ function overviewBody(options) {
           meta: 'Since this process started',
           id: 'tile-calls',
         })}
+        ${tile({
+          // The egress is a live-choice surface now, so the overview must show
+          // which one is in use: an operator debugging a network problem needs
+          // that on the first screen, not on a page they have to know to open.
+          label: 'Egress',
+          value: options.egress === undefined ? 'direct' : options.egress,
+          meta:
+            options.billingEnforce === true ? 'Billing enforced' : 'Billing measured, not enforced',
+          state: options.credentialRefused === true ? 'over' : '',
+        })}
       </div>
       ${card(
         'Subscription limits',
@@ -505,6 +529,12 @@ function overviewBody(options) {
               : 'A stored admin user',
           ],
           ['Upstream mode', `<code>${esc(mode)}</code>`],
+          [
+            'Billing',
+            options.billingEnforce === true
+              ? 'Enforced — a negative balance is refused'
+              : 'Recording only — a negative balance is not refused',
+          ],
           ['Claimed CLI version', `<code>${esc(cliVersion)}</code>`],
         ]),
         {
@@ -802,6 +832,133 @@ function usageBody(options) {
         against another.</p>`;
 }
 
+/**
+ * The Proxies page: which egress is live, and what the candidates look like.
+ *
+ * The emphasis is on the live selection, because that is the one fact an operator
+ * must be able to state without reading anything else. Everything below it is
+ * evidence: which candidates exist, when each was last checked, and whether it
+ * forwarded traffic.
+ *
+ * "Direct" is rendered as a real selectable row rather than as an empty state.
+ * A deployment on direct egress has not failed to configure a proxy; it has
+ * chosen to connect from its own address, and the page should say so.
+ */
+function proxiesBody() {
+  return `${pageHead('proxies')}
+      ${card(
+        'Live egress',
+        `<div id="proxies-live"><p class="empty">Loading…</p></div>
+        <p class="note">Every relayed request leaves through this one address. Switching it changes the
+          egress the subscription presents, so it is a deliberate act — there is no rotation.</p>`,
+      )}
+      ${card(
+        'Candidates',
+        '<div id="proxies-body"><p class="empty">Loading…</p></div>',
+        {
+          actions:
+            '<button class="small" id="check-proxies" type="button">Check all</button><button class="small" id="refresh-proxies" type="button">Refresh</button>',
+          flush: true,
+        },
+      )}
+      ${card(
+        'Add proxy',
+        `<p class="hint">A bare http(s) origin: no credentials, no path, no query. A URL the transport would
+          refuse is refused here too, so a candidate cannot exist that could never be used.</p>
+        <form class="form-inline" id="proxy-form" autocomplete="off" style="margin-top:1rem">
+          <div class="field">
+            <label for="proxy-name">Name</label>
+            <input id="proxy-name" name="name" type="text" maxlength="48" placeholder="gate-a" required>
+          </div>
+          <div class="field">
+            <label for="proxy-url">URL</label>
+            <input id="proxy-url" name="url" type="text" placeholder="http://claude-gate:9077" required>
+          </div>
+          <button type="submit">Add</button>
+        </form>`,
+      )}`;
+}
+
+/**
+ * The Billing page.
+ *
+ * Two audiences on one page, because they answer one question — "who owes what"
+ * — and an operator answering it should not have to cross two screens: the
+ * per-user ledger (balances, plans, top-ups) and the invitation codes that let
+ * new people in.
+ *
+ * Rendered empty and filled by the shared script, like the other data pages. No
+ * money figure is put in the markup: the ledger is the truth and a server-rendered
+ * figure could be stale by the time the page is read.
+ * @param options - console state; `billing` and `invites` are read for the
+ *   enforcement banner only.
+ */
+function billingBody(options) {
+  const enforce = options.billingEnforce === true;
+  const enforcement = enforce
+    ? `<p class="note"><strong>Enforcement is on.</strong> A user whose balance has gone negative is
+        refused with <code>402</code> before their request reaches the subscription.</p>`
+    : `<p class="note"><strong>Enforcement is off.</strong> Charges are recorded so you can see what
+        the traffic is worth, but a negative balance does not stop anyone. Set
+        <code>BILLING_ENFORCE=1</code> to make the balance gate the relay.</p>`;
+  return `${pageHead('billing')}
+      <div id="reveal-slot"></div>
+      ${card(
+        'Money',
+        `<div class="tiles">
+          ${tile({ label: 'Users billed', value: '—', meta: 'accounts with a ledger', id: 'billing-users' })}
+          ${tile({ label: 'Outstanding', value: '—', meta: 'total credit held', id: 'billing-credit' })}
+          ${tile({ label: 'In debt', value: '—', meta: 'negative balances', id: 'billing-debt' })}
+        </div>
+        ${enforcement}`,
+      )}
+      ${card('Balances', '<div id="billing-body"><p class="empty">Loading…</p></div>', {
+        actions: '<button class="small" id="refresh-billing" type="button">Refresh</button>',
+        flush: true,
+      })}
+      ${card(
+        'Add funds',
+        `<p class="hint">Money added here is recorded as a ledger entry with a note. Nothing is charged
+          automatically: this is the manual bookkeeping path, and it is the only one wired up.</p>
+        <form class="form-inline" id="topup-form" autocomplete="off" style="margin-top:1rem">
+          <div class="field">
+            <label for="topup-user">User</label>
+            <select id="topup-user" name="userId" required><option value="">Loading…</option></select>
+          </div>
+          <div class="field compact">
+            <label for="topup-amount">Amount (USD)</label>
+            <input id="topup-amount" name="amount" type="text" inputmode="decimal" placeholder="10.00" required>
+          </div>
+          <div class="field">
+            <label for="topup-note">Note</label>
+            <input id="topup-note" name="note" type="text" maxlength="500" placeholder="invoice #1">
+          </div>
+          <button type="submit">Add funds</button>
+        </form>`,
+      )}
+      ${card(
+        'Invitation codes',
+        `<p class="hint">Registration needs a code. A new code is shown once, immediately after it is
+          created; only its hash is stored.</p>
+        <form class="form-inline" id="invite-form" autocomplete="off" style="margin-top:1rem">
+          <div class="field">
+            <label for="invite-label">Label</label>
+            <input id="invite-label" name="label" type="text" maxlength="64" placeholder="alice">
+          </div>
+          <div class="field compact">
+            <label for="invite-uses">Uses</label>
+            <input id="invite-uses" name="maxUses" type="number" min="1" max="1000" value="1" required>
+          </div>
+          <div class="field compact">
+            <label for="invite-days">Valid for (days)</label>
+            <input id="invite-days" name="days" type="number" min="1" max="365" value="7" required>
+          </div>
+          <button type="submit">Create code</button>
+        </form>
+        <div id="invites-body" style="margin-top:1.25rem"><p class="empty">Loading…</p></div>`,
+      )}`;
+}
+
 function modelsBody(options) {
   return `${pageHead('models')}
       ${card('Model catalog', '<div id="models-body"><p class="empty">Loading…</p></div>', {
@@ -829,7 +986,11 @@ export function renderConsolePage(options = {}) {
             ? usersBody(options)
             : page === 'usage'
               ? usageBody(options)
-              : modelsBody(options);
+              : page === 'proxies'
+                ? proxiesBody(options)
+                : page === 'billing'
+                  ? billingBody(options)
+                  : modelsBody(options);
   return shell(page, body, options);
 }
 
@@ -2059,6 +2220,571 @@ export const CONSOLE_SCRIPT = `
   var renderAccountSigninClose = function () {
     if (signinSlot) signinSlot.textContent = '';
   };
+
+
+  // ---- Billing page -------------------------------------------------------
+  var billingBodyEl = document.getElementById('billing-body');
+  var invitesBodyEl = document.getElementById('invites-body');
+  var topupForm = document.getElementById('topup-form');
+  var inviteForm = document.getElementById('invite-form');
+
+  /** Micro-dollars to a dollar string. Mirrors billing.formatMicros. */
+  var money = function (micros) {
+    if (typeof micros !== 'number' || !isFinite(micros)) return '\u2014';
+    var abs = Math.abs(micros) / 1000000;
+    var sign = micros < 0 ? '-' : '';
+    return sign + '$' + (abs < 1 ? abs.toFixed(4) : abs.toFixed(2));
+  };
+
+  var showReveal = function (label, value) {
+    if (!revealSlot) return;
+    revealSlot.textContent = '';
+    var card = document.createElement('section');
+    card.className = 'card';
+    var head = document.createElement('div');
+    head.className = 'card-head';
+    var title = document.createElement('h2');
+    title.textContent = label;
+    head.append(title);
+    var body = document.createElement('div');
+    body.className = 'card-body';
+    var note = document.createElement('p');
+    note.className = 'hint';
+    note.textContent = 'Shown once. Only a hash is stored, so it cannot be recovered later.';
+    var code = document.createElement('code');
+    code.className = 'secret';
+    code.textContent = value;
+    body.append(note, code);
+    card.append(head, body);
+    revealSlot.append(card);
+  };
+
+  var fillUserSelect = function (users) {
+    if (!topupForm) return;
+    var select = document.getElementById('topup-user');
+    if (!select) return;
+    select.textContent = '';
+    var placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = users.length === 0 ? 'No users yet' : 'Select a user';
+    select.append(placeholder);
+    users.forEach(function (row) {
+      var option = document.createElement('option');
+      option.value = row.userId;
+      option.textContent = row.userId;
+      select.append(option);
+    });
+  };
+
+  var renderBilling = function (payload) {
+    if (!billingBodyEl) return;
+    var users = payload.users || [];
+    billingBodyEl.textContent = '';
+    fillUserSelect(users);
+
+    var credit = 0;
+    var debt = 0;
+    users.forEach(function (row) {
+      if (row.balanceMicros > 0) credit += row.balanceMicros;
+      else debt += row.balanceMicros;
+    });
+    var setTile = function (id, value, meta) {
+      var node = document.getElementById(id);
+      if (!node) return;
+      var valueEl = node.querySelector('[data-value]');
+      var metaEl = node.querySelector('[data-meta]');
+      if (valueEl) valueEl.textContent = value;
+      if (metaEl && meta !== undefined) metaEl.textContent = meta;
+    };
+    setTile('billing-users', String(users.length), 'accounts with a ledger');
+    setTile('billing-credit', money(credit), 'total credit held');
+    var debtors = users.filter(function (row) { return row.balanceMicros < 0; }).length;
+    setTile('billing-debt', String(debtors), debt === 0 ? 'none in debt' : money(debt) + ' owed');
+
+    if (users.length === 0) {
+      var empty = document.createElement('p');
+      empty.className = 'empty';
+      empty.textContent = 'No user has a ledger entry yet.';
+      billingBodyEl.append(empty);
+      return;
+    }
+    var wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    var table = document.createElement('table');
+    table.className = 'data';
+    var thead = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    ['User', 'Plan', 'Balance', 'Spent this period', 'Included left', 'Over', ''].forEach(function (label) {
+      var th = document.createElement('th');
+      th.textContent = label;
+      headRow.append(th);
+    });
+    thead.append(headRow);
+    var tbody = document.createElement('tbody');
+    users.forEach(function (row) {
+      var tr = document.createElement('tr');
+      var userCell = document.createElement('td');
+      userCell.className = 'mono strong';
+      userCell.textContent = row.userId;
+      var planCell = document.createElement('td');
+      planCell.textContent = row.planName || row.planId;
+      var balanceCell = document.createElement('td');
+      balanceCell.className = 'num';
+      balanceCell.textContent = money(row.balanceMicros);
+      if (row.balanceMicros < 0) balanceCell.style.color = 'var(--danger, #b42318)';
+      var spentCell = document.createElement('td');
+      spentCell.className = 'num';
+      spentCell.textContent = money(row.spentMicros);
+      var remainingCell = document.createElement('td');
+      remainingCell.className = 'num';
+      remainingCell.textContent = money(row.includedRemainingMicros);
+      var overCell = document.createElement('td');
+      overCell.className = 'num';
+      overCell.textContent = money(row.overageMicros);
+      var actionCell = document.createElement('td');
+      actionCell.className = 'actions';
+      var planButton = document.createElement('button');
+      planButton.className = 'small';
+      planButton.type = 'button';
+      planButton.textContent = 'Change plan';
+      planButton.setAttribute('data-action', 'plan');
+      planButton.setAttribute('data-id', row.userId);
+      planButton.setAttribute('data-plan', row.planId);
+      actionCell.append(planButton);
+      tr.append(userCell, planCell, balanceCell, spentCell, remainingCell, overCell, actionCell);
+      tbody.append(tr);
+    });
+    table.append(thead, tbody);
+    wrap.append(table);
+    billingBodyEl.append(wrap);
+  };
+
+  var renderInvites = function (invites) {
+    if (!invitesBodyEl) return;
+    invitesBodyEl.textContent = '';
+    if (invites.length === 0) {
+      var empty = document.createElement('p');
+      empty.className = 'empty';
+      empty.textContent = 'No invitation codes yet.';
+      invitesBodyEl.append(empty);
+      return;
+    }
+    var wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    var table = document.createElement('table');
+    table.className = 'data';
+    var thead = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    ['Label', 'Used', 'Expires', 'Status', ''].forEach(function (label) {
+      var th = document.createElement('th');
+      th.textContent = label;
+      headRow.append(th);
+    });
+    thead.append(headRow);
+    var tbody = document.createElement('tbody');
+    invites.forEach(function (invite) {
+      var tr = document.createElement('tr');
+      var labelCell = document.createElement('td');
+      labelCell.className = 'strong';
+      labelCell.textContent = invite.label || '\u2014';
+      var usesCell = document.createElement('td');
+      usesCell.className = 'num';
+      usesCell.textContent = invite.uses + ' / ' + invite.maxUses;
+      var expiresCell = document.createElement('td');
+      expiresCell.className = 'when';
+      expiresCell.textContent = stampOf(invite.expiresAt);
+      var statusCell = document.createElement('td');
+      var status = document.createElement('span');
+      status.className = 'pill ' + (invite.usable ? 'on' : 'off');
+      status.textContent = invite.usable ? 'usable' : (invite.reason || 'unusable');
+      statusCell.append(status);
+      var actionCell = document.createElement('td');
+      actionCell.className = 'actions';
+      var toggle = document.createElement('button');
+      toggle.className = 'small';
+      toggle.type = 'button';
+      toggle.textContent = invite.disabled ? 'Enable' : 'Disable';
+      toggle.setAttribute('data-action', 'invite-toggle');
+      toggle.setAttribute('data-id', invite.id);
+      toggle.setAttribute('data-disabled', invite.disabled ? 'false' : 'true');
+      var remove = document.createElement('button');
+      remove.className = 'small danger';
+      remove.type = 'button';
+      remove.textContent = 'Remove';
+      remove.setAttribute('data-action', 'invite-remove');
+      remove.setAttribute('data-id', invite.id);
+      actionCell.append(toggle, remove);
+      tr.append(labelCell, usesCell, expiresCell, statusCell, actionCell);
+      tbody.append(tr);
+    });
+    table.append(thead, tbody);
+    wrap.append(table);
+    invitesBodyEl.append(wrap);
+  };
+
+  var planNames = [];
+
+  var loadBilling = function () {
+    if (!billingBodyEl) return;
+    get('/admin/api/billing').then(function (result) {
+      if (!result.ok) {
+        billingBodyEl.textContent = '';
+        var p = document.createElement('p');
+        p.className = 'msg err';
+        p.textContent = problem(result, 'Billing');
+        billingBodyEl.append(p);
+        return;
+      }
+      planNames = (result.body && result.body.plans) || [];
+      renderBilling(result.body || {});
+    }).catch(function (error) {
+      billingBodyEl.textContent = String(error && error.message ? error.message : error);
+    });
+  };
+
+  var loadInvites = function () {
+    if (!invitesBodyEl) return;
+    get('/admin/api/invites').then(function (result) {
+      if (!result.ok) {
+        invitesBodyEl.textContent = '';
+        var p = document.createElement('p');
+        p.className = 'msg err';
+        p.textContent = problem(result, 'Invitations');
+        invitesBodyEl.append(p);
+        return;
+      }
+      renderInvites((result.body && result.body.invites) || []);
+    }).catch(function (error) {
+      invitesBodyEl.textContent = String(error && error.message ? error.message : error);
+    });
+  };
+
+
+  // ---- Proxies page -------------------------------------------------------
+  var proxiesBodyEl = document.getElementById('proxies-body');
+  var proxiesLiveEl = document.getElementById('proxies-live');
+  var proxyForm = document.getElementById('proxy-form');
+
+  var renderProxies = function (payload) {
+    if (!proxiesLiveEl || !proxiesBodyEl) return;
+    proxiesLiveEl.textContent = '';
+    var liveName = payload.live;
+    var liveBox = document.createElement('div');
+    liveBox.className = 'tiles';
+    var egress = document.createElement('div');
+    egress.className = 'tile';
+    var egressLabel = document.createElement('p');
+    egressLabel.className = 'tile-label';
+    egressLabel.textContent = 'Egress';
+    var egressValue = document.createElement('p');
+    egressValue.className = 'tile-value';
+    egressValue.textContent = liveName === null ? 'direct' : liveName;
+    var egressMeta = document.createElement('p');
+    egressMeta.className = 'tile-meta';
+    egressMeta.textContent = payload.currentMode === 'direct' ? 'connecting from this host' : 'through a proxy';
+    egress.append(egressLabel, egressValue, egressMeta);
+    liveBox.append(egress);
+    proxiesLiveEl.append(liveBox);
+
+    proxiesBodyEl.textContent = '';
+    var rows = payload.proxies || [];
+    var wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    var table = document.createElement('table');
+    table.className = 'data';
+    var thead = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    ['Name', 'URL', 'Last check', 'Failures', 'Status', ''].forEach(function (label) {
+      var th = document.createElement('th');
+      th.textContent = label;
+      headRow.append(th);
+    });
+    thead.append(headRow);
+    var tbody = document.createElement('tbody');
+    rows.forEach(function (proxy) {
+      var tr = document.createElement('tr');
+      var nameCell = document.createElement('td');
+      nameCell.className = 'strong';
+      nameCell.textContent = proxy.name;
+      if (proxy.name === liveName) {
+        var badge = document.createElement('span');
+        badge.className = 'pill accent';
+        badge.textContent = 'live';
+        badge.style.marginLeft = '0.5rem';
+        nameCell.append(' ', badge);
+      }
+      var urlCell = document.createElement('td');
+      urlCell.className = 'mono';
+      urlCell.textContent = proxy.url;
+      var checkCell = document.createElement('td');
+      checkCell.className = 'when';
+      if (!proxy.lastCheck) {
+        checkCell.textContent = 'never';
+      } else {
+        var age = Math.round(proxy.lastCheck.ageMs / 1000);
+        checkCell.textContent = (proxy.lastCheck.ok ? 'ok' : 'failed') + ' ' + (age < 60 ? age + 's' : Math.round(age / 60) + 'm') + ' ago';
+        if (proxy.lastCheck.latencyMs !== null && proxy.lastCheck.ok) {
+          checkCell.textContent += ' (' + proxy.lastCheck.latencyMs + 'ms)';
+        }
+      }
+      var failuresCell = document.createElement('td');
+      failuresCell.className = 'num';
+      failuresCell.textContent = String(proxy.failures);
+      var statusCell = document.createElement('td');
+      var status = document.createElement('span');
+      status.className = 'pill ' + (proxy.disabled ? 'off' : 'on');
+      status.textContent = proxy.disabled ? 'disabled' : 'enabled';
+      statusCell.append(status);
+      var actionCell = document.createElement('td');
+      actionCell.className = 'actions';
+      if (!proxy.disabled) {
+        var useButton = document.createElement('button');
+        useButton.className = 'small';
+        useButton.type = 'button';
+        useButton.textContent = 'Use';
+        useButton.disabled = proxy.name === liveName;
+        useButton.setAttribute('data-action', 'proxy-live');
+        useButton.setAttribute('data-name', proxy.name);
+        actionCell.append(useButton);
+      }
+      var toggle = document.createElement('button');
+      toggle.className = 'small';
+      toggle.type = 'button';
+      toggle.textContent = proxy.disabled ? 'Enable' : 'Disable';
+      toggle.setAttribute('data-action', 'proxy-toggle');
+      toggle.setAttribute('data-name', proxy.name);
+      toggle.setAttribute('data-disabled', proxy.disabled ? 'false' : 'true');
+      var remove = document.createElement('button');
+      remove.className = 'small danger';
+      remove.type = 'button';
+      remove.textContent = 'Remove';
+      remove.setAttribute('data-action', 'proxy-remove');
+      remove.setAttribute('data-name', proxy.name);
+      actionCell.append(toggle, remove);
+      tr.append(nameCell, urlCell, checkCell, failuresCell, statusCell, actionCell);
+      tbody.append(tr);
+    });
+    table.append(thead, tbody);
+    wrap.append(table);
+    proxiesBodyEl.append(wrap);
+
+    // Direct is always reachable as a choice, so it is rendered even when no
+    // candidate exists.
+    var directRow = document.createElement('p');
+    directRow.className = 'note';
+    directRow.style.padding = '0.75rem 1rem';
+    directRow.textContent = 'Connecting directly from this host is also a choice.';
+    if (liveName !== null) {
+      var directButton = document.createElement('button');
+      directButton.className = 'small';
+      directButton.type = 'button';
+      directButton.textContent = 'Use direct';
+      directButton.style.marginLeft = '0.5rem';
+      directButton.setAttribute('data-action', 'proxy-live');
+      directButton.setAttribute('data-name', '');
+      directRow.append(directButton);
+    }
+    proxiesBodyEl.append(directRow);
+  };
+
+  var loadProxies = function () {
+    if (!proxiesBodyEl) return;
+    get('/admin/api/proxies').then(function (result) {
+      if (!result.ok) {
+        proxiesBodyEl.textContent = '';
+        var p = document.createElement('p');
+        p.className = 'msg err';
+        p.textContent = problem(result, 'Proxies');
+        proxiesBodyEl.append(p);
+        return;
+      }
+      renderProxies(result.body || {});
+    }).catch(function (error) {
+      proxiesBodyEl.textContent = String(error && error.message ? error.message : error);
+    });
+  };
+
+  if (proxiesBodyEl) {
+    loadProxies();
+    var refreshProxies = document.getElementById('refresh-proxies');
+    if (refreshProxies) refreshProxies.addEventListener('click', loadProxies);
+    var checkProxies = document.getElementById('check-proxies');
+    if (checkProxies) {
+      checkProxies.addEventListener('click', function () {
+        checkProxies.disabled = true;
+        // A check makes a real request through each candidate, so it can take a
+        // few seconds; disabling the button is the feedback.
+        post('/admin/api/proxies/check', {}).then(function (result) {
+          checkProxies.disabled = false;
+          if (!result.ok) {
+            window.alert(problem(result, 'Check'));
+            return;
+          }
+          if (result.body && result.body.failedOverTo) {
+            window.alert('The live proxy failed repeatedly; egress moved to ' + result.body.failedOverTo + '.');
+          }
+          renderProxies(result.body || {});
+        }).catch(function () { checkProxies.disabled = false; });
+      });
+    }
+    if (proxyForm) {
+      proxyForm.addEventListener('submit', function (event) {
+        event.preventDefault();
+        var nameInput = document.getElementById('proxy-name');
+        var urlInput = document.getElementById('proxy-url');
+        post('/admin/api/proxies', { name: nameInput.value, url: urlInput.value }).then(function (result) {
+          if (!result.ok) {
+            window.alert(problem(result, 'Add proxy'));
+            return;
+          }
+          nameInput.value = '';
+          urlInput.value = '';
+          loadProxies();
+        });
+      });
+    }
+    document.addEventListener('click', function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var action = target.getAttribute('data-action');
+      if (!action || action.indexOf('proxy-') !== 0) return;
+      var name = target.getAttribute('data-name');
+      if (action === 'proxy-live') {
+        var label = name === '' ? 'direct' : name;
+        if (!window.confirm('Send all traffic through ' + label + '?')) return;
+        post('/admin/api/proxies/live', { name: name === '' ? null : name }).then(function (result) {
+          if (!result.ok) window.alert(problem(result, 'Switch egress'));
+          loadProxies();
+        });
+        return;
+      }
+      if (action === 'proxy-toggle') {
+        send('/admin/api/proxies/' + encodeURIComponent(name), 'PATCH', {
+          disabled: target.getAttribute('data-disabled') === 'true'
+        }).then(function (result) {
+          if (!result.ok) window.alert(problem(result, 'Proxy'));
+          loadProxies();
+        });
+        return;
+      }
+      if (action === 'proxy-remove') {
+        if (!window.confirm('Remove proxy ' + name + '?')) return;
+        send('/admin/api/proxies/' + encodeURIComponent(name), 'DELETE').then(function (result) {
+          if (!result.ok) window.alert(problem(result, 'Proxy'));
+          loadProxies();
+        });
+      }
+    });
+  }
+
+  if (billingBodyEl) {
+    var refreshBilling = document.getElementById('refresh-billing');
+    if (refreshBilling) refreshBilling.addEventListener('click', function () { loadBilling(); loadInvites(); });
+    loadBilling();
+    loadInvites();
+
+    // Top-up: dollars in the form, micro-dollars on the wire. The conversion is
+    // done here with integer arithmetic so a hand-typed "10.00" cannot arrive as
+    // 9.999999.
+    if (topupForm) {
+      topupForm.addEventListener('submit', function (event) {
+        event.preventDefault();
+        var select = document.getElementById('topup-user');
+        var amountInput = document.getElementById('topup-amount');
+        var noteInput = document.getElementById('topup-note');
+        var userId = select ? select.value : '';
+        if (!userId) {
+          window.alert('Choose a user first.');
+          return;
+        }
+        var raw = (amountInput.value || '').trim();
+        if (!/^\d+(\.\d{1,6})?$/.test(raw)) {
+          window.alert('Enter a dollar amount, for example 10 or 12.50.');
+          return;
+        }
+        var parts = raw.split('.');
+        var fraction = (parts[1] || '').padEnd(6, '0').slice(0, 6);
+        var micros = Number(parts[0]) * 1000000 + Number(fraction);
+        post('/admin/api/billing/topup', {
+          userId: userId,
+          amountMicros: micros,
+          note: noteInput ? noteInput.value : ''
+        }).then(function (result) {
+          if (!result.ok) {
+            window.alert(problem(result, 'Top-up'));
+            return;
+          }
+          amountInput.value = '';
+          if (noteInput) noteInput.value = '';
+          loadBilling();
+        });
+      });
+    }
+
+    if (inviteForm) {
+      inviteForm.addEventListener('submit', function (event) {
+        event.preventDefault();
+        var labelInput = document.getElementById('invite-label');
+        var usesInput = document.getElementById('invite-uses');
+        var daysInput = document.getElementById('invite-days');
+        var days = Math.max(1, Math.min(365, Number(daysInput.value) || 7));
+        post('/admin/api/invites', {
+          label: labelInput ? labelInput.value : '',
+          maxUses: Math.max(1, Number(usesInput.value) || 1),
+          expiresAt: days * 24 * 60 * 60 * 1000
+        }).then(function (result) {
+          if (!result.ok) {
+            window.alert(problem(result, 'Invite'));
+            return;
+          }
+          showReveal('Invitation code', result.body.code);
+          if (labelInput) labelInput.value = '';
+          loadInvites();
+        });
+      });
+    }
+
+    // Delegated: the tables are re-rendered on every refresh, so per-row
+    // listeners would be lost with them.
+    document.addEventListener('click', function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var action = target.getAttribute('data-action');
+      var id = target.getAttribute('data-id');
+      if (!action || !id) return;
+      if (action === 'invite-toggle') {
+        send('/admin/api/invites/' + encodeURIComponent(id), 'PATCH', {
+          disabled: target.getAttribute('data-disabled') === 'true'
+        }).then(function (result) {
+          if (!result.ok) window.alert(problem(result, 'Invite'));
+          loadInvites();
+        });
+        return;
+      }
+      if (action === 'invite-remove') {
+        if (!window.confirm('Remove this invitation code?')) return;
+        send('/admin/api/invites/' + encodeURIComponent(id), 'DELETE').then(function (result) {
+          if (!result.ok) window.alert(problem(result, 'Invite'));
+          loadInvites();
+        });
+        return;
+      }
+      if (action === 'plan') {
+        var current = target.getAttribute('data-plan');
+        var ids = planNames.map(function (plan) { return plan.id; });
+        var next = window.prompt('Plan for ' + id + ' (' + ids.join(', ') + '):', current);
+        if (!next) return;
+        if (ids.length > 0 && ids.indexOf(next.trim()) === -1) {
+          window.alert('Unknown plan. Choose one of: ' + ids.join(', '));
+          return;
+        }
+        post('/admin/api/billing/' + encodeURIComponent(id) + '/plan', { planId: next.trim() }).then(function (result) {
+          if (!result.ok) window.alert(problem(result, 'Plan'));
+          loadBilling();
+        });
+      }
+    });
+  }
 
   if (usageBody) loadUsage();
   if (tokensBody || recentBody || tileCalls || byUserBody || byAccountBody) loadTokens(true);

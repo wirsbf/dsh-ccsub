@@ -56,6 +56,33 @@ function defaultGrantsDir(grantPath) {
 }
 
 /**
+ * Where the invite file lives: beside the grant, like every other directory.
+ * @param grantPath - the resolved grant path.
+ * @returns the default invite file path.
+ */
+function defaultInvitesPath(grantPath) {
+  return join(dirname(grantPath), 'invites.json');
+}
+
+/**
+ * Where the billing ledger lives: beside the grant, like every other directory.
+ * @param grantPath - the resolved grant path.
+ * @returns the default ledger path.
+ */
+function defaultBillingPath(grantPath) {
+  return join(dirname(grantPath), 'billing.json');
+}
+
+/**
+ * Where the proxy catalogue lives: beside the grant, like every other directory.
+ * @param grantPath - the resolved grant path.
+ * @returns the default proxy file path.
+ */
+function defaultProxiesPath(grantPath) {
+  return join(dirname(grantPath), 'proxies.json');
+}
+
+/**
  * Build the configuration from the environment.
  * @param env - the process environment.
  * @returns the configuration.
@@ -80,6 +107,12 @@ export function loadConfig(env = process.env) {
   if (accountsPath.length === 0) throw new Error('ACCOUNTS_PATH must not be empty');
   const grantsDir = String(env.GRANTS_DIR ?? defaultGrantsDir(grantPath)).trim();
   if (grantsDir.length === 0) throw new Error('GRANTS_DIR must not be empty');
+  const invitesPath = String(env.INVITES_PATH ?? defaultInvitesPath(grantPath)).trim();
+  if (invitesPath.length === 0) throw new Error('INVITES_PATH must not be empty');
+  const billingPath = String(env.BILLING_PATH ?? defaultBillingPath(grantPath)).trim();
+  if (billingPath.length === 0) throw new Error('BILLING_PATH must not be empty');
+  const proxiesPath = String(env.PROXIES_PATH ?? defaultProxiesPath(grantPath)).trim();
+  if (proxiesPath.length === 0) throw new Error('PROXIES_PATH must not be empty');
   return {
     listenHost,
     listenPort,
@@ -89,6 +122,9 @@ export function loadConfig(env = process.env) {
     usersPath,
     accountsPath,
     grantsDir,
+    invitesPath,
+    billingPath,
+    proxiesPath,
     clientBearer: env.CLIENT_BEARER,
     claudeCliVersion: String(env.CLAUDE_CLI_VERSION ?? '2.1.303').trim() || '2.1.303',
     // Pinned rather than read from this process: the claimed runtime must not
@@ -104,6 +140,22 @@ export function loadConfig(env = process.env) {
     // answers a specific question ("why did this prefix stop matching") and a
     // deployment that is not asking it should not pay for it.
     cacheDiagnostics: bool(env.CACHE_DIAGNOSTICS, false),
+    // Whether billing gates the relay at all.
+    //
+    // Off by default, and that default is deliberate: this server was a
+    // single-operator relay before it metered anything, and turning enforcement on
+    // silently would strand every existing token with a zero balance. A
+    // deployment that wants to charge turns it on explicitly, after granting its
+    // users the funds they are owed.
+    //
+    // With it off, usage is still recorded — the ledger is a measurement either
+    // way — but a negative balance does not refuse a request.
+    billing: {
+      enforce: bool(env.BILLING_ENFORCE, false),
+      // Refuse registration when no usable invite exists, rather than admitting
+      // anyone. Only meaningful when `enforce` is on.
+      requireInvite: bool(env.BILLING_REQUIRE_INVITE, true),
+    },
     logLevel: String(env.LOG_LEVEL ?? 'info').trim() || 'info',
   };
 }
