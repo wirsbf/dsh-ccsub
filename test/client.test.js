@@ -473,6 +473,33 @@ test('the state strip leads the card and collapses the state to one row', async 
   assert.equal(dots.length, 1, 'one state dot');
   assert.equal(dots[0].props['aria-hidden'], 'true');
 
+  // The dot must be nested with the label, not with the two-line text column.
+  // As a sibling of the whole column it centred *between* the label and the
+  // backend fact, so it visibly floated in the gap and read as belonging to
+  // neither; nested in the head row it is centred on the label's line box.
+  const head = byClass(elements, 'ccsub-strip-head');
+  assert.equal(head.length, 1, 'one head row carrying the dot and label');
+  assert.ok(
+    head[0].ancestors.some((className) => className.split(/\s+/).includes('ccsub-strip-text')),
+    'the head row sits inside the text column',
+  );
+  assert.ok(
+    dots[0].ancestors.some((className) => className.split(/\s+/).includes('ccsub-strip-head')),
+    'the dot is nested in the head row, beside the label',
+  );
+  assert.ok(
+    labels[0].ancestors.some((className) => className.split(/\s+/).includes('ccsub-strip-head')),
+    'the label shares that row with the dot',
+  );
+  // The dot's *immediate* parent must be the head row, not the strip. If it is
+  // a direct child of the strip, `align-items` centres it against the whole
+  // two-line column again — which is exactly the misalignment this pins.
+  const nearest = dots[0].ancestors[dots[0].ancestors.length - 1];
+  assert.ok(
+    nearest.split(/\s+/).includes('ccsub-strip-head'),
+    `the dot's nearest ancestor must be the head row, got ${JSON.stringify(nearest)}`,
+  );
+
   // The strip precedes every content section, so the state is read first.
   const stripAt = elements.indexOf(strips[0]);
   const quotaAt = elements.indexOf(byClass(elements, 'ccsub-section')[0]);
@@ -667,7 +694,11 @@ test('a figure once known survives a failed refresh, and the error becomes a not
   const original = globalThis.fetch;
   globalThis.fetch = async (url) => {
     const target = String(url);
-    if (target.endsWith('/quota')) {
+    // The Refresh button now asks the host for a forced probe
+    // (`/quota?force=1`); the mount read stays on the bare path so it keeps
+    // the host's five-minute cache. Both are the same endpoint to this stub.
+    const path = target.split('?')[0];
+    if (path.endsWith('/quota')) {
       quotaCalls += 1;
       // First read succeeds, every later read fails — the sticky 429 shape.
       if (quotaCalls === 1) {
@@ -832,7 +863,6 @@ test('every class used in the markup has a rule in the injected stylesheet', asy
   const cssEnd = source.indexOf('`;', cssStart);
   assert.ok(cssStart > 0 && cssEnd > cssStart, 'the stylesheet string is present');
   const css = source.slice(cssStart, cssEnd);
-
   const styled = new Set([...css.matchAll(/\.(ccsub-[A-Za-z0-9_-]+)/g)].map((match) => match[1]));
   const ids = new Set([...source.matchAll(/id: '(ccsub-[A-Za-z0-9_-]+)'/g)].map((match) => match[1]));
   const outsideCss = source.slice(0, cssStart) + source.slice(cssEnd);
@@ -844,6 +874,38 @@ test('every class used in the markup has a rule in the injected stylesheet', asy
   // And no rule is dead weight.
   const unused = [...styled].filter((name) => !used.has(name));
   assert.deepEqual(unused, [], `CSS rules never used in markup: ${unused.join(', ')}`);
+});
+
+test('the stylesheet literal contains no unescaped backtick or dollar-brace', async () => {
+  // The card ships as one plain module, so its CSS lives in a template literal
+  // and every backtick or `${` inside a CSS *comment* breaks the script at parse
+  // time — not at render time, which means the whole card vanishes rather than
+  // looking wrong. This caught a real regression: documenting a selector as
+  // `var(--token,literal)` inside a CSS comment silently killed the module, and
+  // `node --check` was the only thing that noticed. Pin it here so the suite
+  // reports it too, with the offending line.
+  const cssStart = source.indexOf('const CSS = `');
+  const cssEnd = source.indexOf('`;', cssStart);
+  const body = source.slice(cssStart + 'const CSS = `'.length, cssEnd);
+  const strayBacktick = body.indexOf('`');
+  assert.equal(
+    strayBacktick,
+    -1,
+    `unescaped backtick at offset ${strayBacktick}: ${JSON.stringify(body.slice(Math.max(0, strayBacktick - 40), strayBacktick + 40))}`,
+  );
+  const strayInterpolation = body.indexOf('${');
+  assert.equal(
+    strayInterpolation,
+    -1,
+    `template interpolation in CSS at offset ${strayInterpolation}: ${JSON.stringify(body.slice(Math.max(0, strayInterpolation - 40), strayInterpolation + 40))}`,
+  );
+
+  // And the module as a whole must at least parse as a script body. Cheap, but
+  // it is the difference between "renders wrong" and "renders nothing".
+  assert.doesNotThrow(() => {
+    // eslint-disable-next-line no-new-func
+    new Function(source);
+  }, 'the card module must parse as JavaScript');
 });
 
 test('a connected card with several subscriptions renders one block each', async (t) => {
@@ -922,4 +984,185 @@ test('a connected card still renders an account whose quota probe failed', async
 
   const { elements } = await settle(components[0], { t: copy });
   assert.equal(byClass(elements, 'ccsub-account-block').length, 1, 'the account is still listed');
+});
+
+// ---------------------------------------------------------------------------
+// Regressions found on the live install: the first-paint flash, a Refresh
+// button that could not force a probe, and an egress panel that reported on a
+// setting claude-server mode never reads.
+// ---------------------------------------------------------------------------
+
+test('the first paint is a quiet placeholder, not a dashboard of errors', async (t) => {
+  // The reported symptom was "opens as a screenful of red, then flashes into
+  // the correct quota view". Root cause: `status === null` fell through to the
+  // signed-in dashboard, so the state strip announced "Not signed in" and the
+  // egress block rendered with no proxy at all — `.ccsub-code.bad` plus
+  // "No proxy configured — every request will be refused" — about a route that
+  // had not answered yet. Then the fetch landed and it flipped.
+  //
+  // This renders the frame *before* any response arrives. The stub never
+  // resolves, so the only thing on screen is whatever the unhydrated component
+  // paints.
+  const runtime = liveReact();
+  const { components, t: copy } = await boot(runtime.React);
+  const { settle } = runtime;
+  const original = globalThis.fetch;
+  globalThis.fetch = () => new Promise(() => {});
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+
+  const { text, elements } = await settle(components[0], { t: copy }, 3);
+
+  // Nothing may claim a state or an egress verdict it has not been told.
+  assert.doesNotMatch(text, /Not signed in/, 'no invented sign-in state');
+  assert.doesNotMatch(text, /No proxy configured/, 'no invented proxy failure');
+  assert.equal(byClass(elements, 'ccsub-code').length, 0, 'nothing is marked bad before the first read');
+  assert.equal(byClass(elements, 'ccsub-dot').length, 0, 'no state dot before there is a state');
+  assert.equal(byClass(elements, 'ccsub-meter').length, 0, 'no empty meters');
+  assert.equal(
+    elements.filter((element) => element.props.role === 'alert').length,
+    0,
+    'a first paint with no answer is not an error',
+  );
+
+  // What it does say: that it is loading.
+  assert.equal(byClass(elements, 'ccsub-loading').length, 1, 'the loading placeholder renders');
+  assert.match(text, /Loading/);
+});
+
+test('the Refresh button forces a probe instead of re-reading the cache', async (t) => {
+  // The host keeps a five-minute cache in front of the usage endpoint. While
+  // the button went through the cached path it returned the identical payload,
+  // so the numbers never moved and the control looked dead.
+  const runtime = liveReact();
+  const { components, t: copy } = await boot(runtime.React);
+  const { settle } = runtime;
+  const seen = stubFetch(t, {
+    [`${API}/status`]: statusBody(),
+    [`${API}/quota`]: { windows: [{ kind: 'session', usedPercent: 12 }] },
+  });
+
+  const first = await settle(components[0], { t: copy });
+  // The mount read must stay on the bare path: opening the panel should not
+  // spend the endpoint's scarce rate-limit budget.
+  assert.ok(
+    seen.some((url) => url === `${API}/quota`),
+    'the mount read is uncached-path',
+  );
+  assert.equal(
+    seen.filter((url) => url.includes('force')).length,
+    0,
+    'opening the card never forces a probe',
+  );
+
+  const refresh = byClass(first.elements, 'ccsub-btn').find(
+    (button) => button.props.onClick !== undefined && /Refresh/.test(String(button.children ?? '')),
+  );
+  assert.ok(refresh !== undefined, 'the refresh control is present');
+  refresh.props.onClick();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  assert.ok(
+    seen.some((url) => url === `${API}/quota?force=1`),
+    'clicking Refresh asks the host for a fresh reading',
+  );
+});
+
+test('claude-server mode renders no egress panel at all', async (t) => {
+  // The proxy governs nothing in this mode: the process never talks to
+  // Anthropic, so its egress address is not what Anthropic sees. The card used
+  // to show the block anyway and then, worse, a section whose only content was
+  // a note explaining that the section does not apply.
+  const runtime = liveReact();
+  const { components, t: copy } = await boot(runtime.React);
+  const { settle } = runtime;
+  stubFetch(t, {
+    [`${API}/status`]: statusBody({
+      mode: 'claude-server',
+      grant: { configured: false },
+      claudeServer: { url: 'https://claude.example', valid: true, bearerConfigured: true },
+      proxy: { active: false, valid: true, url: 'http://127.0.0.1:9077', allow: [], requireEgressCheck: true },
+    }),
+    [`${API}/quota`]: { windows: [{ kind: 'session', usedPercent: 12 }] },
+  });
+  const { text, elements } = await settle(components[0], { t: copy });
+
+  assert.equal(byClass(elements, 'ccsub-section').length, 1, 'only the quota section remains');
+  assert.doesNotMatch(text, /Egress protection/, 'the panel is gone, not merely reworded');
+  assert.doesNotMatch(text, /Check egress now/, 'and its action with it');
+  assert.doesNotMatch(text, /Inactive: requests go through/, 'no explanation of an absent control');
+});
+
+test('direct mode still renders the egress panel', async (t) => {
+  // The other half of the previous test: hiding it in claude-server mode must
+  // not hide it where it is the actual transport guarantee.
+  const runtime = liveReact();
+  const { components, t: copy } = await boot(runtime.React);
+  const { settle } = runtime;
+  stubFetch(t, {
+    [`${API}/status`]: statusBody(),
+    [`${API}/quota`]: { windows: [{ kind: 'session', usedPercent: 12 }] },
+  });
+  const { text, elements } = await settle(components[0], { t: copy });
+
+  assert.match(text, /Egress protection/);
+  assert.match(text, /egress\.internal:3128/);
+  assert.ok(
+    byClass(elements, 'ccsub-btn').some((button) => /Check egress now/.test(String(button.children ?? ''))),
+    'the probe action is offered where the proxy is live',
+  );
+});
+
+test('the route settings panel hides its proxy controls in claude-server mode', async (t) => {
+  // Same rule as the card's egress section, applied to the settings panel: in
+  // claude-server mode these three controls edit a proxy nothing uses. They are
+  // gated on the form's own mode, so flipping the select (which is what an
+  // operator does before saving) reveals them without a save first.
+  const runtime = liveReact();
+  const { components, t: copy } = await boot(runtime.React);
+  const { settle, instances } = runtime;
+  stubFetch(t, {
+    [`${API}/status`]: statusBody({
+      mode: 'claude-server',
+      grant: { configured: false },
+      claudeServer: { url: 'https://claude.example', valid: true, bearerConfigured: true },
+    }),
+    [`${API}/quota`]: { windows: [] },
+    [`${API}/settings`]: settingsBody({ mode: 'claude-server' }),
+  });
+
+  await settle(components[0], { t: copy });
+  const section = instances.find((store) => store.name === 'ClaudeSubscriptionSection');
+  assert.ok(section, 'the section component rendered');
+  section.hooks[0] = true;
+
+  const open = await settle(components[0], { t: copy });
+  assert.match(open.text, /Save settings/, 'the panel opened');
+  assert.match(open.text, /Where the subscription lives/, 'the transport group is still there');
+  assert.doesNotMatch(open.text, /Proxy & egress/, 'the proxy group is gone in this mode');
+  assert.doesNotMatch(open.text, /Egress allowlist/, 'and its controls with it');
+
+  // Identity and timing are mode-independent and must survive.
+  assert.match(open.text, /Identity & context/);
+  assert.match(open.text, /Timing & quota/);
+});
+
+test('the route settings panel shows its proxy controls in direct mode', async (t) => {
+  const runtime = liveReact();
+  const { components, t: copy } = await boot(runtime.React);
+  const { settle, instances } = runtime;
+  stubFetch(t, {
+    [`${API}/status`]: statusBody(),
+    [`${API}/quota`]: { windows: [] },
+    [`${API}/settings`]: settingsBody(),
+  });
+
+  await settle(components[0], { t: copy });
+  const section = instances.find((store) => store.name === 'ClaudeSubscriptionSection');
+  section.hooks[0] = true;
+
+  const open = await settle(components[0], { t: copy });
+  assert.match(open.text, /Proxy & egress/);
+  assert.match(open.text, /Egress allowlist/);
 });
