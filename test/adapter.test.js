@@ -10,7 +10,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { profileFor } from '../lib/adapter.js';
+import { LlmError } from '@deepseek-ai/dsh-llm';
+import { createAdapter, profileFor } from '../lib/adapter.js';
 
 /** A provider-shaped stub; `profileFor` reads only the id and catalog. */
 const provider = { id: 'claude-sub', models: [] };
@@ -57,5 +58,69 @@ describe('profileFor', () => {
     });
     assert.equal(profile.streamIdleTimeoutMs, 12_345);
     assert.equal(profile.maxRequestImageBytes, 987);
+  });
+});
+
+describe('createAdapter listModels fault tolerance', () => {
+  it('returns [] without calling resolveApiKey when route is not ready', async () => {
+    let resolveCalled = false;
+    const adapter = createAdapter({
+      provider: { id: 'claude-sub', models: [], getModels: () => [] },
+      isRouteAvailable: async () => false,
+      listProviderModels: () => [{ provider: 'claude-sub', id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' }],
+      resolveApiKey: async () => {
+        resolveCalled = true;
+        throw new LlmError('not configured', 'NOT_CONFIGURED');
+      },
+    });
+    const models = await adapter.listModels('claude-sub');
+    assert.deepEqual(models, []);
+    assert.equal(resolveCalled, false);
+  });
+
+  it('returns [] cleanly when readiness check, listing, or resolveApiKey throws', async () => {
+    const adapterA = createAdapter({
+      provider: { id: 'claude-sub', models: [], getModels: () => [] },
+      isRouteAvailable: async () => {
+        throw new LlmError('not signed in', 'NOT_CONFIGURED');
+      },
+      resolveApiKey: async () => 'unused',
+    });
+    assert.deepEqual(await adapterA.listModels('claude-sub'), []);
+
+    const adapterB = createAdapter({
+      provider: { id: 'claude-sub', models: [], getModels: () => [] },
+      isRouteAvailable: async () => true,
+      listProviderModels: () => {
+        throw new Error('catalog exploded');
+      },
+      resolveApiKey: async () => 'unused',
+    });
+    assert.deepEqual(await adapterB.listModels('claude-sub'), []);
+
+    const adapterC = createAdapter({
+      provider: { id: 'claude-sub', models: [], getModels: () => [] },
+      resolveApiKey: async () => {
+        throw new LlmError('dsh-ccsub: not signed in', 'NOT_CONFIGURED');
+      },
+    });
+    assert.deepEqual(await adapterC.listModels('claude-sub'), []);
+  });
+
+  it('lists models without calling blocking resolveApiKey when route is ready', async () => {
+    let resolveCalled = false;
+    const expected = [{ provider: 'claude-sub', id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' }];
+    const adapter = createAdapter({
+      provider: { id: 'claude-sub', models: [], getModels: () => [] },
+      isRouteAvailable: async () => true,
+      listProviderModels: () => expected,
+      resolveApiKey: async () => {
+        resolveCalled = true;
+        throw new Error('must not park or probe during listModels');
+      },
+    });
+    const models = await adapter.listModels('claude-sub');
+    assert.deepEqual(models, expected);
+    assert.equal(resolveCalled, false);
   });
 });
